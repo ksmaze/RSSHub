@@ -4,8 +4,6 @@ import { config } from '@/config';
 import type { DataItem, Route } from '@/types';
 import { ViewType } from '@/types';
 import cache from '@/utils/cache';
-import { manager } from '@/utils/cookie-cloud';
-import logger from '@/utils/logger';
 import ofetch from '@/utils/ofetch';
 import { parseDate } from '@/utils/parse-date';
 
@@ -18,19 +16,14 @@ export const route: Route = {
     features: {
         requireConfig: [
             {
-                name: 'COOKIE_CLOUD_HOST',
+                name: 'XIAOYUZHOU_TOKEN',
                 optional: true,
-                description: 'CookieCloud 服务地址，用于同步小宇宙登录 cookie',
+                description: '小宇宙 refresh token',
             },
             {
-                name: 'COOKIE_CLOUD_UUID',
+                name: 'XIAOYUZHOU_ID',
                 optional: true,
-                description: 'CookieCloud UUID',
-            },
-            {
-                name: 'COOKIE_CLOUD_PASSWORD',
-                optional: true,
-                description: 'CookieCloud password',
+                description: '与小宇宙 refresh token 配对的 device id',
             },
         ],
         requirePuppeteer: false,
@@ -52,6 +45,14 @@ export const route: Route = {
 
 const baseUrl = 'https://www.xiaoyuzhoufm.com';
 const apiBaseUrl = 'https://api.xiaoyuzhoufm.com';
+const refreshTokenCacheKey = 'XIAOYUZHOU_TOKEN';
+const accessTokenCacheKey = 'XIAOYUZHOU_ACCESS_TOKEN';
+const refreshTokenCacheExpire = 60 * 24 * 60 * 60;
+const accessTokenCacheExpire = 2 * 60 * 60;
+const accessTokenExpire = accessTokenCacheExpire * 1000;
+
+let refreshedAccessToken: { value: string; expiresAt: number } | undefined;
+let refreshPromise: Promise<string | undefined> | undefined;
 
 const isPaidEpisode = (episode) => episode.payType === 'PAY_EPISODE' || episode.isPrivateMedia || Boolean(episode.product);
 
@@ -71,6 +72,101 @@ const getEnclosureUrl = (episode) => {
     return episode.media?.source?.url || episode.enclosure?.url;
 };
 
+const getAuthHeaders = (accessToken: string) => {
+    const headers: Record<string, string> = {
+        'x-jike-access-token': accessToken,
+    };
+    if (config.xiaoyuzhou.device_id) {
+        headers['x-jike-device-id'] = config.xiaoyuzhou.device_id;
+    }
+    return headers;
+};
+
+async function getAccessToken() {
+    if (refreshedAccessToken && refreshedAccessToken.expiresAt > Date.now()) {
+        return refreshedAccessToken.value;
+    }
+
+    const cachedAccessToken = await cache.get(accessTokenCacheKey);
+    if (cachedAccessToken) {
+        refreshedAccessToken = {
+            value: cachedAccessToken,
+            expiresAt: Date.now() + accessTokenExpire,
+        };
+        return cachedAccessToken;
+    }
+
+    return refreshAccessToken();
+}
+
+async function refreshAccessToken() {
+    const refreshToken = (await cache.get(refreshTokenCacheKey)) || config.xiaoyuzhou.refresh_token;
+    if (!refreshToken) {
+        return;
+    }
+
+    refreshPromise ||= (async () => {
+        try {
+            const headers: Record<string, string> = {
+                Accept: '*/*',
+                'Accept-Language': 'zh-Hant-HK;q=1.0, zh-Hans-CN;q=0.9',
+                'App-BuildNo': '1576',
+                'App-Version': '2.57.1',
+                BundleID: 'app.podcast.cosmos',
+                'Content-Type': 'application/x-www-form-urlencoded; charset=utf-8',
+                Manufacturer: 'Apple',
+                Market: 'AppStore',
+                Model: 'iPhone14,2',
+                OS: 'ios',
+                'OS-Version': '17.4.1',
+                Timezone: 'Asia/Shanghai',
+                'User-Agent': 'Xiaoyuzhou/2.57.1 (build:1576; iOS 17.4.1)',
+                WifiConnected: 'true',
+                'app-permissions': '4',
+                'x-custom-xiaoyuzhou-app-dev': '',
+                'x-jike-refresh-token': refreshToken,
+            };
+            if (config.xiaoyuzhou.device_id) {
+                headers['x-jike-device-id'] = config.xiaoyuzhou.device_id;
+            }
+
+            const response: any = await ofetch(`${apiBaseUrl}/app_auth_tokens.refresh`, {
+                method: 'POST',
+                headers,
+            });
+            const nextAccessToken = response['x-jike-access-token'];
+            const nextRefreshToken = response['x-jike-refresh-token'];
+            if (!nextAccessToken) {
+                return;
+            }
+            if (nextRefreshToken) {
+                await cache.set(refreshTokenCacheKey, nextRefreshToken, refreshTokenCacheExpire);
+            }
+            await cache.set(accessTokenCacheKey, nextAccessToken, accessTokenCacheExpire);
+            refreshedAccessToken = {
+                value: nextAccessToken,
+                expiresAt: Date.now() + accessTokenExpire,
+            };
+            return nextAccessToken;
+        } catch {
+            return;
+        }
+    })();
+
+    const currentRefreshPromise = refreshPromise;
+    if (!currentRefreshPromise) {
+        return;
+    }
+
+    try {
+        return await currentRefreshPromise;
+    } finally {
+        if (refreshPromise === currentRefreshPromise) {
+            refreshPromise = undefined;
+        }
+    }
+}
+
 async function getAuthenticatedEpisode(eid: string, accessToken?: string) {
     if (!accessToken) {
         return;
@@ -78,9 +174,7 @@ async function getAuthenticatedEpisode(eid: string, accessToken?: string) {
 
     try {
         const response: any = await ofetch(`${apiBaseUrl}/v1/episode/get?eid=${eid}`, {
-            headers: {
-                'x-jike-access-token': accessToken,
-            },
+            headers: getAuthHeaders(accessToken),
         });
         return response.data;
     } catch {
@@ -93,82 +187,140 @@ async function getPublicEpisode(eid: string, buildId: string) {
     return response.pageProps.episode;
 }
 
-async function handler(ctx) {
-    await manager.initial(config.cookieCloud);
-    const cookies = await manager.cookieJar.getCookies(baseUrl);
-    logger.info('cookie' + cookies);
-    const accessToken = cookies.find((item) => item.key === 'x-jike-access-token')?.value;
-    logger.info('accessToken: ' + accessToken);
-
-    const id = ctx.req.param('id');
-    let link;
-    let response;
-    let $;
-    let pageData;
-
-    // First try podcast URL, if that fails try episode URL
+async function getAuthenticatedPodcast(pid: string, accessToken: string) {
     try {
-        link = `${baseUrl}/podcast/${id}`;
-        response = await ofetch(link);
-
-        $ = load(response);
-        const nextDataElement = $('#__NEXT_DATA__').get(0);
-        pageData = JSON.parse(nextDataElement.children[0].data);
-
-        // If no episodes found, we should try episode URL
-        if (!pageData.props.pageProps.podcast?.episodes) {
-            throw new Error('No episodes found in podcast data');
-        }
+        const response: any = await ofetch(`${apiBaseUrl}/v1/podcast/get?pid=${pid}`, {
+            headers: getAuthHeaders(accessToken),
+        });
+        return response.data;
     } catch {
-        // Try as episode instead
-        link = `${baseUrl}/episode/${id}`;
-        response = await ofetch(link);
+        return;
+    }
+}
 
-        $ = load(response);
-        const podcastLink = $('a[href^="/podcast/"].name').attr('href');
+async function getAuthenticatedEpisodeList(pid: string, accessToken: string) {
+    try {
+        const response: any = await ofetch(`${apiBaseUrl}/v1/episode/list`, {
+            method: 'POST',
+            body: {
+                order: 'desc',
+                pid,
+            },
+            headers: {
+                'Content-Type': 'application/json',
+                ...getAuthHeaders(accessToken),
+            },
+        });
+        return response.data;
+    } catch {
+        return;
+    }
+}
 
-        if (podcastLink) {
-            const podcastId = podcastLink.split('/').pop();
-            link = `${baseUrl}/podcast/${podcastId}`;
+async function getAuthenticatedPodcastData(id: string, accessToken: string) {
+    const podcast = await getAuthenticatedPodcast(id, accessToken);
+    if (podcast?.pid) {
+        return { podcastId: podcast.pid, podcast };
+    }
+
+    const episode = await getAuthenticatedEpisode(id, accessToken);
+    if (!episode?.pid) {
+        return;
+    }
+
+    const episodePodcast = await getAuthenticatedPodcast(episode.pid, accessToken);
+    if (episodePodcast?.pid) {
+        return { podcastId: episodePodcast.pid, podcast: episodePodcast };
+    }
+}
+
+async function handler(ctx) {
+    const accessToken = await getAccessToken();
+    const id = ctx.req.param('id');
+    let podcast;
+    let episodes;
+    let pageData;
+    let episodeAccessToken;
+
+    if (accessToken) {
+        const authenticatedPodcastData = await getAuthenticatedPodcastData(id, accessToken);
+        if (authenticatedPodcastData) {
+            const authenticatedEpisodes = await getAuthenticatedEpisodeList(authenticatedPodcastData.podcastId, accessToken);
+            if (Array.isArray(authenticatedEpisodes)) {
+                podcast = authenticatedPodcastData.podcast;
+                episodes = authenticatedEpisodes;
+                episodeAccessToken = accessToken;
+            }
+        }
+    }
+
+    if (!episodes) {
+        let link;
+        let response;
+        let $;
+
+        // First try podcast URL, if that fails try episode URL
+        try {
+            link = `${baseUrl}/podcast/${id}`;
             response = await ofetch(link);
 
             $ = load(response);
             const nextDataElement = $('#__NEXT_DATA__').get(0);
             pageData = JSON.parse(nextDataElement.children[0].data);
-        }
-    }
 
-    let episodes = pageData.props.pageProps.podcast.episodes.map((item) => ({
-        title: decorateTitle(item),
-        enclosure_url: getEnclosureUrl(item),
-        itunes_duration: item.duration,
-        enclosure_type: item.media?.mimeType || 'audio/mpeg',
-        link: `${baseUrl}/episode/${item.eid}`,
-        eid: item.eid,
-        pubDate: parseDate(item.pubDate),
-        itunes_item_image: (item.image || item.podcast?.image)?.smallPicUrl,
-    }));
+            // If no episodes found, we should try episode URL
+            if (!pageData.props.pageProps.podcast?.episodes) {
+                throw new Error('No episodes found in podcast data');
+            }
+        } catch {
+            // Try as episode instead
+            link = `${baseUrl}/episode/${id}`;
+            response = await ofetch(link);
+
+            $ = load(response);
+            const podcastLink = $('a[href^="/podcast/"].name').attr('href');
+
+            if (podcastLink) {
+                const podcastId = podcastLink.split('/').pop();
+                link = `${baseUrl}/podcast/${podcastId}`;
+                response = await ofetch(link);
+
+                $ = load(response);
+                const nextDataElement = $('#__NEXT_DATA__').get(0);
+                pageData = JSON.parse(nextDataElement.children[0].data);
+            }
+        }
+
+        podcast = pageData.props.pageProps.podcast;
+        episodes = podcast.episodes;
+    }
 
     episodes = await Promise.all(
         episodes.map((item) =>
-            cache.tryGet(`${item.link}:${accessToken ? 'authenticated' : 'public'}`, async () => {
-                const episodeItem = (await getAuthenticatedEpisode(item.eid, accessToken)) || (await getPublicEpisode(item.eid, pageData.buildId));
-                item.title = decorateTitle(episodeItem);
-                item.enclosure_url = getEnclosureUrl(episodeItem);
-                item.enclosure_type = episodeItem.media?.mimeType || item.enclosure_type;
-                item.description = episodeItem.shownotes || episodeItem.description || episodeItem.title || '';
-                return item as DataItem;
+            cache.tryGet(`${baseUrl}/episode/${item.eid}:${episodeAccessToken ? 'authenticated' : 'public'}`, async () => {
+                const episodeItem = episodeAccessToken ? (await getAuthenticatedEpisode(item.eid, episodeAccessToken)) || item : await getPublicEpisode(item.eid, pageData.buildId);
+                return {
+                    title: decorateTitle(episodeItem),
+                    enclosure_url: getEnclosureUrl(episodeItem),
+                    itunes_duration: episodeItem.duration,
+                    enclosure_type: episodeItem.media?.mimeType || 'audio/mpeg',
+                    link: `${baseUrl}/episode/${episodeItem.eid}`,
+                    eid: episodeItem.eid,
+                    pubDate: parseDate(episodeItem.pubDate),
+                    itunes_item_image: (episodeItem.image || episodeItem.podcast?.image)?.smallPicUrl,
+                    description: episodeItem.shownotes || episodeItem.description || episodeItem.title || '',
+                } as DataItem;
             })
         )
     );
 
     return {
-        title: pageData.props.pageProps.podcast.title,
-        link: `${baseUrl}/podcast/${pageData.props.pageProps.podcast.pid}`,
-        itunes_author: pageData.props.pageProps.podcast.author,
+        title: podcast.title,
+        link: `${baseUrl}/podcast/${podcast.pid}`,
+        itunes_author: podcast.author,
         itunes_category: '',
-        image: pageData.props.pageProps.podcast.image.smallPicUrl,
+        image: podcast.image.smallPicUrl,
         item: episodes,
-        description: pageData.props.pageProps.podcast.description,
+        description: podcast.description,
     };
 }
