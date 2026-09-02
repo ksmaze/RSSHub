@@ -125,3 +125,50 @@
 53. **Comments Language**: Write code comments in English for consistency and accessibility.
 
 54. **Parentheses in Arrow Functions**: Always use parentheses around arrow function parameters, even for single parameters.
+
+## Build & Test
+
+- **Build**: Run `pnpm build` from the project root as the canonical compilation check. It handles path aliases and JSX. Do not use `npx tsc`, `npx tsc --noEmit`, `pnpm typecheck`, or `pnpm build:route`.
+- **Compose configuration changes**: Run `docker-compose up -d --remove-orphans` after changing ports, volumes, images, or environment configuration. Compose compares the running state with the YAML and only recreates containers whose configuration changed.
+- **Code/build changes**: Restart the affected mounted service with `docker-compose restart rsshub` (or the specific service) when route verification uses the Docker stack. Compose does not detect file-content changes inside mounts.
+- **Route verification**: With the stack running, fetch the relevant RSSHub endpoint from `http://localhost:13828`.
+
+## Docker Stack (`docker-compose.yml`)
+
+- **rsshub** — RSSHub app on port `13828`, uses Redis for cache, browserless for Puppeteer, and mounts the repository root as `/app`.
+- **browserless** — Headless Chrome for Puppeteer (`ws://browserless:3000`). This is no longer used in favor of FlareSolverr.
+- **flaresolverr** — FlareSolverr proxy at `http://flaresolverr:8191` (default port) for bypassing Cloudflare. Configured via the `FLARESOLVERR_URL` environment variable in the rsshub container.
+- **redis** — Redis cache backend.
+- **service.rss** (FreshRSS) on port `13829`, **db** (Postgres), and **watchtower** for auto-updates.
+
+## Key Utilities
+
+### `lib/utils/flaresolverr.ts`
+
+- Wraps the FlareSolverr API (`POST /v1`) with session management.
+- `getFlareSolverrSession()` creates a session and returns `{ get, post, destroy }`.
+- `get(url, { cookieJar?, maxTimeout? })` fetches a URL via FlareSolverr `request.get`, syncing cookies from and to a `tough-cookie` `CookieJar`.
+- `post(url, { cookieJar?, maxTimeout?, postData? })` sends a POST via FlareSolverr `request.post`. `postData` is the URL-encoded form body string.
+- `destroy()` cleans up the FlareSolverr session. Callers should use `finally` blocks.
+- Configuration: `FLARESOLVERR_URL` environment variable (for example, `http://flaresolverr:8191`) and `FLARESOLVERR_MAX_TIMEOUT` (default `60000`).
+
+### `lib/utils/puppeteer.ts`
+
+- `getPuppeteerPage(url, options)` launches a Puppeteer browser and returns `{ page, destory, browser }`.
+- Connects via `PUPPETEER_WS_ENDPOINT` (browserless) or launches locally.
+
+### `lib/utils/cookie-cloud.ts`
+
+- `manager` singleton with a `cookieJar` (`tough-cookie` `CookieJar`).
+- Call `manager.initial(config.cookieCloud)` to start syncing cookies from CookieCloud.
+- Use `manager.cookieJar` to pass cookies to FlareSolverr, Puppeteer, or got.
+
+### `lib/utils/got.ts` / `lib/utils/ofetch.ts`
+
+- HTTP clients with retry, proxy, and cookie-jar support.
+
+## Config (`lib/config.ts`)
+
+- All configuration is provided through environment variables and read in `calculateValue()`.
+- The configuration type is `Config`, exported alongside `config`.
+- Route-specific configuration (cookies, tokens) is stored under named keys such as `config.bilibili` and `config.twitter`.
