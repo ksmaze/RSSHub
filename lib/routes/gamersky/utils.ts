@@ -25,6 +25,87 @@ interface UserArticleList {
     total: number;
 }
 
+interface PostAuthor {
+    name?: string;
+}
+
+interface Post {
+    id?: number | string;
+    author?: PostAuthor;
+    contentInHtml?: string;
+    publishTime?: string;
+    thumbnailUrl?: string;
+    title?: string;
+}
+
+interface PostPageResponse {
+    post?: Post;
+}
+
+const postPageUrl = 'https://router11.gamersky.com/@/postPage/index/6.33.60/0/App_Android';
+
+const resolveUrl = (url: string) => (url.startsWith('//') ? `https:${url}` : url);
+
+const getPostPage = async (postUrl: string) => {
+    const response = await ofetch<PostPageResponse>(postPageUrl, {
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/json; charset=utf-8',
+            'User-Agent': 'GSApp/6.33.60 (Android) Android/16 wap_dingBuDaoHang/CPH2747',
+        },
+        body: JSON.stringify({ postUrl }),
+    });
+    return response.post;
+};
+
+const getRedirectUrl = (content?: string) => content?.match(/_gsObjectPageURL\s*=\s*["']([^"']+)["']/)?.[1];
+
+const getSourceId = (url: string) => {
+    try {
+        const parsedUrl = new URL(url);
+        return parsedUrl.searchParams.get('contentId') || parsedUrl.pathname.match(/\/(\d+)\.shtml$/)?.[1];
+    } catch {
+        return;
+    }
+};
+
+const appendSourceId = (url: string, sourceId?: string) => {
+    if (!sourceId) {
+        return url;
+    }
+
+    const resolvedUrl = new URL(url);
+    resolvedUrl.searchParams.set('sourceId', sourceId);
+    return resolvedUrl.href;
+};
+
+const normalizeContent = (html: string) => {
+    const $ = load(html);
+    const content = $.root();
+    content.find('.appGameBuyCardIframe, .GSAppButton, .Mid2L_down').remove();
+    content.find('a').each((_, element) => {
+        if (element.attribs.href === 'javascript:void(0);') {
+            element.attribs.href = '';
+        }
+    });
+    content.find('img').each((_, element) => {
+        const imageUrl = element.attribs.imageurl || element.attribs['data-origin'] || element.attribs.sourceimageurl || element.attribs.src;
+        if (imageUrl) {
+            element.attribs.src = resolveUrl(imageUrl);
+        }
+    });
+    content.find('iframe').each((_, element) => {
+        const iframeUrl = element.attribs.src === 'about:blank' ? element.attribs['data-pageurl'] || element.attribs['data-src'] || element.attribs.originalsrc : element.attribs.src;
+        if (iframeUrl) {
+            element.attribs.src = resolveUrl(iframeUrl);
+        }
+    });
+    content.find('[style]').each((_, element) => {
+        element.attribs.style = '';
+    });
+    return content.html() ?? '';
+};
+
 export const getArticleList = async (nodeId: string) => {
     const response = await ofetch<ArticleList>(
         `https://db2.gamersky.com/LabelJsonpAjax.aspx?${new URLSearchParams({
@@ -68,33 +149,34 @@ export const parseArticleList = (response: string) => {
         .filter((item) => item !== undefined) satisfies DataItem[];
 };
 
-export const getArticle = (item) =>
-    cache.tryGet(item.link, async () => {
-        const response = await ofetch('https://router3.gamersky.com/@/postPage/index/6.16.40/0/App_Android', {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json; charset=utf-8',
-            },
-            body: JSON.stringify({ postUrl: item.link }),
-            parseResponse: JSON.parse,
-        });
-        const $ = load(response.post.contentInHtml);
-        const content = $.root();
-        content.find('.appGameBuyCardIframe, .GSAppButton, .Mid2L_down').remove();
-        content.find('a').each((_, item) => {
-            if (item.attribs.href === 'javascript:void(0);') {
-                item.attribs.href = '';
-            }
-        });
-        content.find('img').each((_, item) => {
-            item.attribs.src = item.attribs.imageurl;
-        });
-        content.find('[style]').each((_, item) => {
-            item.attribs.style = '';
-        });
-        item.description = content.html() || item.description;
-        return item satisfies DataItem;
+export const getArticle = (item: DataItem) => {
+    const link = item.link;
+    if (!link) {
+        return Promise.resolve(item);
+    }
+
+    return cache.tryGet(`gamersky:article:v2:${link}`, async () => {
+        const sourcePost = await getPostPage(link);
+        const redirectUrl = getRedirectUrl(sourcePost?.contentInHtml);
+        const sourceId = getSourceId(link) || (sourcePost?.id ? String(sourcePost.id) : undefined);
+        const post = redirectUrl ? await getPostPage(appendSourceId(redirectUrl, sourceId)) : sourcePost;
+
+        if (!post?.contentInHtml) {
+            return item;
+        }
+
+        const pubDate = post.publishTime ? parseDate(post.publishTime) : undefined;
+        const author = post.author?.name;
+        return {
+            ...item,
+            title: post.title || item.title,
+            description: normalizeContent(post.contentInHtml),
+            ...(post.thumbnailUrl && { image: resolveUrl(post.thumbnailUrl) }),
+            ...(pubDate && { pubDate }),
+            ...(author && { author }),
+        } satisfies DataItem;
     }) as Promise<DataItem>;
+};
 
 export const getUserArticleList = async (userId: string) => {
     const response = await ofetch<UserArticleList>(
