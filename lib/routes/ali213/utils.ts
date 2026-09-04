@@ -18,6 +18,7 @@ interface RecommendItem {
     jumpUrl?: number | string;
     createTime?: number | string;
     pic?: string[];
+    subList?: RecommendItem[];
 }
 
 interface NewsDetail {
@@ -42,6 +43,13 @@ interface ClubResponse {
     data?: {
         threadMainDetail?: ClubThreadMainDetail;
     };
+}
+
+interface SpecialArticle {
+    ID?: string | number;
+    Title?: string;
+    PicPath?: string;
+    addtime?: string | number;
 }
 
 const isExternalUrl = (value: string) => value.startsWith('http://') || value.startsWith('https://') || value.startsWith('//');
@@ -105,16 +113,46 @@ const normalizeContent = (html: string) => {
 };
 
 export const getArticleList = async (navId: string) => {
-    const response = await ofetch<{ data: { list: RecommendItem[] } }>(`https://newapi.ali213.net/app/v1/recommendList?navId=${navId}&pageNum=20&pageNo=1&confirmNo=31`);
+    const response = await ofetch<{ data: { list: RecommendItem[] } }>(`https://newapi.ali213.net/app/v1/recommendList?navId=${navId}&pageNo=1&pageSize=50&lastId=0&keyword=&confirmNo=0`);
 
     return response.data.list;
 };
+
+export const getSpecialArticleList = async (topicId: string) => {
+    const response = await ofetch<{ status: number; data: SpecialArticle[] }>(`https://api3.ali213.net/feedearn/zxztshow?id=${topicId}`, { parseResponse: JSON.parse });
+    if (response.status !== 1) {
+        throw new Error(`Ali213 special feed ${topicId} returned an invalid response`);
+    }
+
+    return response.data;
+};
+
+export const parseSpecialArticleList = (list: SpecialArticle[]) =>
+    list
+        .map((item) => {
+            const id = String(item.ID ?? '');
+            if (!id || !item.Title) {
+                return;
+            }
+
+            const rawTimestamp = String(item.addtime ?? '');
+            const timestamp = rawTimestamp ? Number(rawTimestamp) : NaN;
+            const pubDate = Number.isFinite(timestamp) ? parseDate(timestamp * 1000) : undefined;
+            return {
+                title: item.Title,
+                id,
+                link: `https://3g.ali213.net/news/html/${id}.html`,
+                image: item.PicPath,
+                ...(pubDate && { pubDate }),
+            };
+        })
+        .filter((item) => item !== undefined) satisfies DataItem[];
 
 export const parseArticleList = (list: RecommendItem[]) =>
     list
         .map((item) => {
             const jumpUrl = String(item.jumpUrl ?? '');
-            if (!item.label || !jumpUrl || (!isExternalUrl(jumpUrl) && !/^\d+$/.test(jumpUrl))) {
+            if (item.subList?.length || !item.label || !jumpUrl || (!isExternalUrl(jumpUrl) && !/^\d+$/.test(jumpUrl))) {
                 return;
             }
 
@@ -157,19 +195,23 @@ const formatClubArticle = (item: DataItem, detail: ClubThreadMainDetail) => {
     } satisfies DataItem;
 };
 
-const isClubUrl = (value: string) => value.startsWith('https://club.ali213.net/') || value.startsWith('http://club.ali213.net/');
+const isAli213NewsUrl = (value: string) => value.startsWith('https://3g.ali213.net/news/html/') || value.startsWith('http://3g.ali213.net/news/html/');
 
-const getClubId = (value: string) => {
-    if (!isClubUrl(value)) {
-        return;
-    }
-
+const isAli213ClubUrl = (value: string) => {
     try {
         const url = new URL(value);
-        return url.searchParams.get('id') || url.pathname.match(/\/(?:activity|thread)\/(\d+)/)?.[1];
+        return url.hostname === 'club.ali213.net' && url.pathname.startsWith('/application/thread/');
     } catch {
+        return false;
+    }
+};
+
+const getClubId = (value: string) => {
+    if (!isAli213ClubUrl(value)) {
         return;
     }
+
+    return new URL(value).searchParams.get('id') || undefined;
 };
 
 const getExternalArticle = async (item: DataItem) => {
@@ -213,9 +255,13 @@ const getClubArticle = async (item: DataItem) => {
     return detail ? formatClubArticle(item, detail) : item;
 };
 
-const getNewsOrClubArticle = async (item: DataItem) => {
+const getNewsArticle = async (item: DataItem) => {
+    if (!item.id) {
+        return item;
+    }
+
     const newsResponse = await ofetch<NewsDetail>(`https://3g.ali213.net/app/news/newsdetailN?v=1&id=${item.id}&yb=1`, { parseResponse: JSON.parse });
-    return newsResponse?.Content ? formatNewsArticle(item, newsResponse) : getClubArticle(item);
+    return newsResponse?.Content ? formatNewsArticle(item, newsResponse) : item;
 };
 
 export const getArticle = (item: DataItem) => {
@@ -225,7 +271,15 @@ export const getArticle = (item: DataItem) => {
 
     const clubId = getClubId(item.link);
     const article = clubId && !item.id ? { ...item, id: clubId } : item;
-    const getContent = () => (isClubUrl(item.link!) ? getClubArticle(article) : article.id ? getNewsOrClubArticle(article) : getExternalArticle(article));
+    const getContent = () => {
+        if (isAli213NewsUrl(article.link!)) {
+            return getNewsArticle(article);
+        }
+        if (isAli213ClubUrl(article.link!)) {
+            return getClubArticle(article);
+        }
+        return getExternalArticle(article);
+    };
     return cache.tryGet(item.link, getContent) as Promise<DataItem>;
 };
 
