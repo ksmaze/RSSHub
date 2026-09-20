@@ -8,6 +8,7 @@ import { manager } from '@/utils/cookie-cloud';
 import { getFlareSolverrSession } from '@/utils/flaresolverr';
 import logger from '@/utils/logger';
 import { parseDate } from '@/utils/parse-date';
+import wait from '@/utils/wait';
 
 const allowDomain = new Set(['javdb.com', 'javdb571.com', 'javdb36.com', 'javdb007.com', 'javdb521.com']);
 
@@ -48,6 +49,7 @@ const ProcessItems = async (ctx, currentUrl, title) => {
         for (const item of baseItems) {
             // eslint-disable-next-line no-await-in-loop
             const detailItem = (await cache.tryGet(item.link as string, async () => {
+                await wait(2000);
                 const { content: detailHtml } = await session.get(item.link as string, { cookieJar: manager.cookieJar, retry: 0 });
                 const content = load(detailHtml);
 
