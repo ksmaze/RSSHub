@@ -1,102 +1,69 @@
-import { load } from 'cheerio';
-
-import { config } from '@/config';
 import { type Data, type DataItem, type Route, ViewType } from '@/types';
-import { manager } from '@/utils/cookie-cloud';
-import { getFlareSolverrSession } from '@/utils/flaresolverr';
 import ofetch from '@/utils/ofetch';
 import { parseDate } from '@/utils/parse-date';
 
 const rootUrl = 'https://alphasignal.ai';
 const currentUrl = `${rootUrl}/news`;
-const sessionUrl = `${rootUrl}/api/auth/session`;
-const apiUrl = 'https://api.alphasignal.ai/api/news';
+const apiUrl = `${rootUrl}/api-proxy/api/feed`;
 
-interface SessionResponse {
-    user?: {
-        token?: string;
-    };
-}
-
-interface NewsItem {
+interface FeedItem {
     news_id: string;
+    slug?: string;
     title: string;
     subtitle?: string;
+    app_path?: string;
+    content_type?: string;
+    publish_time?: string;
+    alphasignal_image?: string;
+    video_url?: string | null;
+    author?: {
+        name?: string;
+    };
     regular_categories?: string[];
     advanced_categories?: string[];
-    content_type?: string;
-    name?: string;
-    alphasignal_image?: string;
-    video_url?: string;
-    publish_time?: string;
-    slug?: string;
 }
 
-interface NewsResponse {
+interface FeedResponse {
     success: boolean;
-    data?: {
-        data?: NewsItem[];
-    };
+    data?: FeedItem[];
 }
 
-const parseNewsItem = (item: NewsItem): DataItem => {
+const parseFeedItem = (item: FeedItem): DataItem => {
     const categories = [...(item.regular_categories ?? []), ...(item.advanced_categories ?? []), ...(item.content_type ? [item.content_type] : [])];
+    const path = item.app_path ?? `/${item.content_type ?? 'news'}/${item.slug ?? item.news_id}`;
 
     return {
         title: item.title,
-        link: item.slug ? `${currentUrl}/${item.slug}` : `${currentUrl}/${item.news_id}`,
+        link: new URL(path, rootUrl).href,
         description: item.subtitle,
         pubDate: item.publish_time ? parseDate(item.publish_time) : undefined,
-        author: item.name,
+        author: item.author?.name,
         category: [...new Set(categories)],
         guid: item.news_id,
         image: item.alphasignal_image,
-        enclosure_url: item.video_url,
+        enclosure_url: item.video_url ?? undefined,
         enclosure_type: item.video_url ? 'video/mp4' : undefined,
     };
 };
 
 export const handler = async (): Promise<Data> => {
-    await manager.initial(config.cookieCloud);
-
-    const session = await getFlareSolverrSession();
-    let sessionResponse: SessionResponse;
-
-    try {
-        const { content } = await session.get(sessionUrl, { cookieJar: manager.cookieJar, retry: 0 });
-        sessionResponse = JSON.parse(load(content)('body').text() || '{}');
-    } finally {
-        await session.destroy();
-    }
-
-    const token = sessionResponse.user?.token;
-    if (!token) {
-        throw new Error('AlphaSignal authentication failed. Ensure CookieCloud contains valid logged-in cookies for alphasignal.ai.');
-    }
-
-    const response = await ofetch<NewsResponse>(apiUrl, {
-        method: 'POST',
-        headers: {
-            Authorization: `Bearer ${token}`,
-            Origin: rootUrl,
-        },
-        body: {
-            page: 1,
-            limit: 12,
+    const response = await ofetch<FeedResponse>(apiUrl, {
+        query: {
             sort: 'latest',
-            timeframe: 'latest',
+            range: 'all',
+            limit: 12,
         },
     });
 
-    if (!response.success || !response.data?.data) {
-        throw new Error('AlphaSignal news API returned an invalid response. The account token may have expired.');
+    if (!response.success || !response.data) {
+        throw new Error('AlphaSignal feed API returned an invalid response.');
     }
 
     return {
         title: 'AlphaSignal - Latest News',
         description: 'The Best of Machine Learning, Summarized by AI.',
         link: currentUrl,
-        item: response.data.data.map(parseNewsItem),
+        item: response.data.map(parseFeedItem),
     };
 };
 
@@ -108,29 +75,12 @@ export const route: Route = {
     handler,
     example: '/alphasignal/latest-news',
     parameters: undefined,
-    description: 'Get the latest AlphaSignal news using a logged-in account from CookieCloud.',
+    description: 'Get the latest AlphaSignal news, models and papers.',
     categories: ['programming'],
     features: {
-        requireConfig: [
-            {
-                name: 'COOKIE_CLOUD_HOST',
-                description: 'CookieCloud server URL',
-            },
-            {
-                name: 'COOKIE_CLOUD_UUID',
-                description: 'CookieCloud UUID',
-            },
-            {
-                name: 'COOKIE_CLOUD_PASSWORD',
-                description: 'CookieCloud password',
-            },
-            {
-                name: 'FLARESOLVERR_URL',
-                description: 'FlareSolverr server URL',
-            },
-        ],
+        requireConfig: false,
         requirePuppeteer: false,
-        antiCrawler: true,
+        antiCrawler: false,
         supportRadar: true,
         supportBT: false,
         supportPodcast: false,
@@ -138,7 +88,7 @@ export const route: Route = {
     },
     radar: [
         {
-            source: ['alphasignal.ai/news'],
+            source: ['alphasignal.ai/news', 'alphasignal.ai/'],
             target: '/latest-news',
         },
     ],
