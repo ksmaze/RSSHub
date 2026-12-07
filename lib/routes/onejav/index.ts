@@ -2,7 +2,7 @@ import { load } from 'cheerio';
 import type { Context } from 'hono';
 
 import type { DataItem, Route } from '@/types';
-import got from '@/utils/got';
+import { getFlareSolverrSession } from '@/utils/flaresolverr';
 import { parseDate } from '@/utils/parse-date';
 
 export const route: Route = {
@@ -23,7 +23,7 @@ export const route: Route = {
     features: {
         requireConfig: false,
         requirePuppeteer: false,
-        antiCrawler: false,
+        antiCrawler: true,
         supportRadar: true,
         supportBT: true,
         supportPodcast: false,
@@ -37,10 +37,13 @@ async function handler(ctx: Context) {
     const rootUrl = 'https://onejav.com';
     const currentUrl = new URL(query, rootUrl).href;
 
-    const { data } = await got({
-        method: 'get',
-        url: currentUrl,
-    });
+    const session = await getFlareSolverrSession();
+    let data: string;
+    try {
+        ({ content: data } = await session.get(currentUrl));
+    } finally {
+        await session.destroy();
+    }
 
     const $ = load(data);
     const items: DataItem[] = $('.card.mb-3')
