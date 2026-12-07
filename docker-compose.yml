@@ -62,6 +62,8 @@ services:
             - LOG_HTML=${LOG_HTML:-false}
             - CAPTCHA_SOLVER=${CAPTCHA_SOLVER:-none}
             - TZ=America/Los_Angeles
+        volumes:
+            - ./flaresolverr-config:/config
         restart: always
         networks:
             - rssforever
