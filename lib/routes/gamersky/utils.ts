@@ -42,6 +42,9 @@ interface PostPageResponse {
     post?: Post;
 }
 
+// gamersky resets the connection when Referer points to its own domains, which RSSHub sets by default
+const headers = { Referer: 'https://www.google.com/' };
+
 const postPageUrl = 'https://router11.gamersky.com/@/postPage/index/6.33.60/0/App_Android';
 
 const resolveUrl = (url: string) => (url.startsWith('//') ? `https:${url}` : url);
@@ -50,6 +53,7 @@ const getPostPage = async (postUrl: string) => {
     const response = await ofetch<PostPageResponse>(postPageUrl, {
         method: 'POST',
         headers: {
+            ...headers,
             'Content-Type': 'application/json; charset=utf-8',
             'User-Agent': 'GSApp/6.33.60 (Android) Android/16 wap_dingBuDaoHang/CPH2747',
         },
@@ -119,6 +123,7 @@ export const getArticleList = async (nodeId: string) => {
             }),
         })}`,
         {
+            headers,
             parseResponse: (txt) => JSON.parse(txt.match(/\((.+)\);/)?.[1] ?? '{}'),
         }
     );
@@ -184,6 +189,7 @@ export const getUserArticleList = async (userId: string) => {
             jsondata: JSON.stringify({ pageIndex: 1, pageSize: 20, userId }),
         })}`,
         {
+            headers,
             parseResponse: (txt) => JSON.parse(txt.slice(1, -2)),
         }
     );
@@ -212,7 +218,7 @@ export const parseUserArticleList = (body: string) => {
 
 export const getUserArticle = (item: DataItem) =>
     cache.tryGet(item.link!, async () => {
-        const response = await ofetch(item.link!);
+        const response = await ofetch(item.link!, { headers });
         const $ = load(response);
         item.description = $('.qzcmt-content-txt').html() || item.description;
         return item;
